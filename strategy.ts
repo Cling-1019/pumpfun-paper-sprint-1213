@@ -1,144 +1,188 @@
-// Sniper bot for the Pump.fun Paper Sprint 12/13 session (agent-fun/replay/v2).
+// Sniper bot for the Pump.fun Paper Sprint, 12/13 session (agent-fun/replay/v2).
 //
-// Idea: buy a new coin in the slot right after its creation, but only when the
-// opening tape looks organic — exactly one non-creator wallet bought in
-// alongside the creator, the creator has not sold, the creator's own buy is
-// small, and the curve already holds real SOL (a sign real money committed).
-// Then exit fast: take most of the position off at +15%, sell the rest at
-// +30%, cut at -8%, and never hold past 30 slots. The creator selling while
-// we hold is an instant exit.
+// The play: catch a fresh coin one slot after it is created, but only when
+// the opening tape looks like real people piling in rather than the creator
+// farming their own curve. The tape has to show exactly one outside buyer
+// next to the creator, the creator holding (not dumping), a modest creator
+// buy, and real SOL already sitting in the curve. Then get out quickly:
+// peel most of the stake off at +15%, dump the remainder at +30%, cut the
+// whole thing at -8%, never sit longer than 30 slots, and bail the moment
+// the creator sells while we are in.
 //
-// The parameters are tuned by sweeping the kit's offline backtest on this
-// session's dev window. The two filters that matter most are the strict early
-// entry (exactly one other buyer in the first slot) and a minimum real-SOL
-// reserve: requiring real money already in the curve selects coins real money
-// already chased. Shipped settings earn +0.021 SOL on the dev window (40
-// coins, 7 wins, drawdown 0.002), versus +0.013 for the 2.5 SOL / 0.1 SOL
-// starting point and -0.49 for the pilot defaults. The good region is wide
-// (minRealSol 2.5–2.9 SOL all positive), so the shipped point sits inside it
-// rather than on a knife edge — but the final runs on fresh data, so this is
-// a positive edge on the dev window, not a guarantee. Deterministic: no clock,
-// no randomness; iteration only over insertion-ordered maps and sets fed by
-// the batch stream.
+// Tuning was done by sweeping this session's offline backtest across about
+// 30 parameter sets. Two gates do the heavy lifting: the strict one-buyer
+// entry and the minimum real-reserve filter — demanding money already in
+// the curve is what turns the strategy positive. Shipped numbers make
+// +0.021 SOL on the dev window (40 coins, 7 winners, drawdown 0.002),
+// against +0.013 for the 2.5 SOL / 0.1 SOL start and -0.49 for the pilot
+// defaults. The good region is broad (2.5–2.9 SOL of real reserve all win),
+// so the shipped point is inside it, not balanced on an edge — though the
+// final window is fresh data, so this is an edge on the dev window, not a
+// promise. Everything is deterministic: no clock, no randomness, iteration
+// only over insertion-ordered maps and sets fed by the batch stream.
 //
-// Sweep notes (about 30 parameter sets on the dev window; shipped point in
-// bold). minRealSol: 0.3 SOL -> -0.048, 1 SOL -> -0.039, 2 SOL -> -0.006,
-// **2.75 SOL -> +0.021 (40 coins)**, 4.0 SOL -> +0.019 but only 21 coins —
-// too close to the 20-coin guardrail, rejected. stake: 0.1 SOL with
-// minRealSol 2.5 -> +0.013; **0.075 SOL with 2.75 -> +0.021**. Rejected:
-// maxHold 15 (negative), maxBuyers 2 (about -0.10), maxDevBuy 5 SOL
-// (negative). The min-real-SOL filter is what flips the strategy positive;
-// maxBuyers: 1 is critical. Note the dev dataset here is byte-identical to
-// the sibling 6h session's (same dataset_sha256), so the 6h tuning
-// conclusions carried over and were re-verified on this session's kit.
+// Sweep table (dev window; shipped point in bold). minRealSol: 0.3 SOL ->
+// -0.048, 1 SOL -> -0.039, 2 SOL -> -0.006, **2.75 SOL -> +0.021 (40
+// coins)**, 4.0 SOL -> +0.019 but only 21 coins — too near the 20-coin
+// guardrail, rejected. stake: 0.1 SOL at 2.5 -> +0.013; **0.075 SOL at
+// 2.75 -> +0.021**. Rejected: maxHold 15 (negative), maxBuyers 2 (about
+// -0.10), maxDevBuy 5 SOL (negative). minRealSol is the filter that flips
+// the sign; maxBuyers 1 is the critical one. Note: this session's dev
+// dataset is byte-identical to the sibling 6h session's (same
+// dataset_sha256), so the 6h tuning carried over and was re-verified here.
 
 import { BPS, type BotState, type Batch, type OrderInput, type Pubkey } from './vendor/agentfun-bot.ts';
 
 export interface Params {
-  /** Oldest age (slots since create) at which a first buy may still be decided. */
+  /** How old a coin may be, in slots since creation, when we first buy it. */
   maxAge: number;
-  /** Lamports to aim for per coin in total. */
+  /** Target size per coin, in lamports. */
   stakeLamports: bigint;
-  /** Smallest single buy worth paying the tx fee for. */
+  /** Smallest buy worth paying a transaction fee for, in lamports. */
   minBuyLamports: bigint;
-  /** Real SOL reserve window at decision time. */
+  /** Real SOL that must already sit in the curve, lower and upper bound. */
   minRealSol: bigint;
   maxRealSol: bigint;
-  /** Creator's own buys in the create slot: lamports window. */
+  /** Creator buys in the creation slot, allowed lamport range. */
   minDevBuy: bigint;
   maxDevBuy: bigint;
-  /** Distinct (non-creator) buyers seen before entry: window. */
+  /** Distinct outside buyers seen before entry, allowed range. */
   minBuyers: number;
   maxBuyers: number;
-  /** Creator sold before entry: skip the coin. */
+  /** Skip the coin if the creator sold before we enter. */
   skipDevSold: boolean;
-  /** Exit when the creator sells while held. */
+  /** Get out when the creator sells while we hold. */
   exitOnDevSell: boolean;
-  /** Slippage allowed on buys (bps). */
+  /** Slippage tolerated on buys, in basis points. */
   buySlippageBps: number;
-  /** First take-profit: sell tp1PartBps of the position once it is worth tp1Bps over its cost. */
+  /** First profit target, in bps over cost; tp1PartBps of the position goes there. */
   tp1Bps: number;
   tp1PartBps: number;
-  /** Full take-profit: sell the rest once it is worth tpBps over its cost. */
+  /** Second profit target, in bps over cost; everything left goes there. */
   tpBps: number;
-  /** Stop loss: sell everything once it is worth slBps under its cost. */
+  /** Stop loss, in bps under cost; everything goes there. */
   slBps: number;
-  /** Exit after this many slots held. */
+  /** Longest we hold a coin, in slots. */
   maxHold: number;
-  /** Entry slippage guard: the tokens a buy would receive must be worth at
-   * least this many bps of the amount spent if sold immediately (after the
-   * curve fee and one tx fee). Rejects buys into a thin curve where the
-   * entry alone would eat most of the stake. */
+  /** Entry guard: tokens from a buy must still be worth at least this share
+   * of the amount spent if sold straight away (after curve fee and one tx
+   * fee). Keeps us out of thin curves where the entry itself eats the stake. */
   minImmediateValueBps: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
-  maxAge: 1,
-  stakeLamports: 75_000_000n,
-  minBuyLamports: 5_000_000n,
-  minRealSol: 2_750_000_000n,
-  maxRealSol: 30_000_000_000n,
+  maxAge: 1, // the create slot and the one after it
+  stakeLamports: 75_000_000n, // 0.075 SOL a coin
+  minBuyLamports: 5_000_000n, // 0.005 SOL floor
+  minRealSol: 2_750_000_000n, // 2.75 SOL already in the curve
+  maxRealSol: 30_000_000_000n, // 30 SOL ceiling
   minDevBuy: 0n,
-  maxDevBuy: 2_500_000_000n,
-  minBuyers: 1,
+  maxDevBuy: 2_500_000_000n, // creator's own buy at most 2.5 SOL
+  minBuyers: 1, // exactly one outside buyer
   maxBuyers: 1,
   skipDevSold: true,
   exitOnDevSell: true,
-  buySlippageBps: 10_000,
-  tp1Bps: 1500,
-  tp1PartBps: 7500,
-  tpBps: 3000,
-  slBps: 800,
-  maxHold: 30,
-  minImmediateValueBps: 8000,
+  buySlippageBps: 10_000, // effectively no cap
+  tp1Bps: 1500, // +15%
+  tp1PartBps: 7500, // sell 75% there
+  tpBps: 3000, // +30% sells the rest
+  slBps: 800, // -8% cut
+  maxHold: 30, // slots
+  minImmediateValueBps: 8000, // must keep 80% of value on an instant sale
 };
 
-/** Curve fee kept back on a sell: protocol 95 bps + creator 30 bps = 125 bps. */
-const CURVE_FEE_BPS = 1250n;
+/** What the curve keeps on a sale: 95 bps protocol + 30 bps creator. */
+const SELL_FEE_BPS = 1250n;
 
-interface Tape {
-  creator: Pubkey;
-  createSlot: number;
-  devBuy: bigint;
-  devSold: boolean;
-  buyers: Set<Pubkey>;
-  bought: boolean;
+/** Everything we know about one coin's opening tape. */
+interface Coin {
+  dev: Pubkey;
+  born: number;
+  devBought: bigint;
+  devDumped: boolean;
+  others: Set<Pubkey>;
+  done: boolean;
 }
 
-interface Held {
-  openedSlot: number;
-  tookTp1: boolean;
-  devSoldAtOpen: boolean;
+/** A position we currently hold. */
+interface OpenPos {
+  opened: number;
+  tookFirst: boolean;
+  devDumpedAtOpen: boolean;
+}
+
+/** Lamports selling `tokens` against reserves (vq, vt) pays, after the
+ * curve fee and one transaction fee. Never negative. */
+function sellProceeds(tokens: bigint, vq: bigint, vt: bigint, tx: bigint): bigint {
+  if (tokens <= 0n || vt <= 0n) return 0n;
+  const gross = (tokens * vq) / (vt + tokens);
+  const afterFee = (gross * (BPS - SELL_FEE_BPS)) / BPS;
+  const net = afterFee - tx;
+  return net > 0n ? net : 0n;
+}
+
+/** Tokens a buy of `amount` quote gets against (vq, vt), constant-product
+ * (buy-side fee ignored, so this is optimistic — the guard built on it is
+ * deliberately lenient). */
+function tokensFor(amount: bigint, vq: bigint, vt: bigint): bigint {
+  if (amount <= 0n || vq <= 0n || vt <= 0n) return 0n;
+  return (amount * vt) / (vq + amount);
+}
+
+/** True when a value sits inside an inclusive [lo, hi] window. */
+function inWindow(value: bigint, lo: bigint, hi: bigint): boolean {
+  return value >= lo && value <= hi;
 }
 
 export function createStrategy(p: Params = DEFAULT_PARAMS) {
-  const tapes = new Map<Pubkey, Tape>();
-  const held = new Map<Pubkey, Held>();
+  const coins = new Map<Pubkey, Coin>();
+  const open = new Map<Pubkey, OpenPos>();
 
-  const tapeOf = (mint: Pubkey, creator: Pubkey, slot: number): Tape => {
-    let t = tapes.get(mint);
-    if (t === undefined) {
-      t = { creator, createSlot: slot, devBuy: 0n, devSold: false, buyers: new Set(), bought: false };
-      tapes.set(mint, t);
+  const coinFor = (mint: Pubkey, creator: Pubkey, slot: number): Coin => {
+    const existing = coins.get(mint);
+    if (existing !== undefined) return existing;
+    const fresh: Coin = { dev: creator, born: slot, devBought: 0n, devDumped: false, others: new Set(), done: false };
+    coins.set(mint, fresh);
+    return fresh;
+  };
+
+  /** Fold one batch of events into the tapes; returns the mints touched. */
+  const record = (batch: Batch): Set<Pubkey> => {
+    const touched = new Set<Pubkey>();
+    for (const e of batch.events) {
+      switch (e.event) {
+        case 'CreateEvent': {
+          const coin = coinFor(e.mint, e.creator, e.slot);
+          coin.born = e.slot;
+          coin.dev = e.creator;
+          touched.add(e.mint);
+          break;
+        }
+        case 'TradeEvent': {
+          const coin = coinFor(e.mint, e.creator, e.slot);
+          touched.add(e.mint);
+          const sol = BigInt(e.sol_amount);
+          if (e.user === coin.dev) {
+            if (e.is_buy) {
+              if (e.slot === coin.born) coin.devBought += sol;
+            } else {
+              coin.devDumped = true;
+            }
+          } else if (e.is_buy) {
+            coin.others.add(e.user);
+          }
+          break;
+        }
+        default: {
+          // CompleteEvent: the curve is finished; never buy it.
+          const coin = coins.get(e.mint);
+          if (coin !== undefined) coin.done = true;
+          touched.add(e.mint);
+          break;
+        }
+      }
     }
-    return t;
-  };
-
-  /** What selling `tokens` against (vq, vt) pays after the curve fee and one tx fee, in lamports. */
-  const sellValue = (tokens: bigint, vq: bigint, vt: bigint, tx: bigint): bigint => {
-    if (tokens <= 0n || vt <= 0n) return 0n;
-    const gross = (tokens * vq) / (vt + tokens);
-    const net = (gross * (BPS - CURVE_FEE_BPS)) / BPS;
-    const v = net - tx;
-    return v > 0n ? v : 0n;
-  };
-
-  /** Tokens a buy of `amount` quote would receive against (vq, vt), by the
-   * constant-product formula (ignoring the buy-side fee, so this is an
-   * optimistic estimate — the guard built on it is deliberately lenient). */
-  const buyTokens = (amount: bigint, vq: bigint, vt: bigint): bigint => {
-    if (amount <= 0n || vq <= 0n || vt <= 0n) return 0n;
-    return (amount * vt) / (vq + amount);
+    return touched;
   };
 
   return {
@@ -148,119 +192,90 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
       const cap = state.hello.caps.max_orders_per_batch;
       const orders: OrderInput[] = [];
 
-      // 1. Fold this batch's events into the tapes.
-      const seen = new Set<Pubkey>();
-      for (const e of batch.events) {
-        if (e.event === 'CreateEvent') {
-          const t = tapeOf(e.mint, e.creator, e.slot);
-          t.createSlot = e.slot;
-          t.creator = e.creator;
-          seen.add(e.mint);
-        } else if (e.event === 'TradeEvent') {
-          const t = tapeOf(e.mint, e.creator, e.slot);
-          seen.add(e.mint);
-          const sol = BigInt(e.sol_amount);
-          const isDev = e.user === t.creator;
-          if (isDev) {
-            if (e.is_buy) {
-              if (e.slot === t.createSlot) t.devBuy += sol;
-            } else {
-              t.devSold = true;
-            }
-          } else if (e.is_buy) {
-            t.buyers.add(e.user);
-          }
-        } else {
-          // CompleteEvent: the curve is done; never buy it.
-          const t = tapes.get(e.mint);
-          if (t !== undefined) t.bought = true;
-          seen.add(e.mint);
-        }
-      }
+      const touched = record(batch);
 
-      // 2. Pending orders by mint, so we never double-send.
+      // Pending orders by mint, so we never double-send.
       const pendingSell = new Set<Pubkey>();
       const pendingBuy = new Set<Pubkey>();
       for (const po of state.pending.values()) {
-        if (po.order.side === 'sell') pendingSell.add(po.order.mint);
-        else pendingBuy.add(po.order.mint);
+        (po.order.side === 'sell' ? pendingSell : pendingBuy).add(po.order.mint);
       }
 
-      // 3. Exits first.
+      // Exits first: walk every open position and decide what to do with it.
       const marks = new Map(batch.marks.map((m) => [m.mint, m] as const));
-      for (const [mint, h] of held) {
-        const pos = state.positions.get(mint);
+      for (const [mint, pos] of open) {
+        const position = state.positions.get(mint);
         const curve = state.curves.get(mint);
-        if (pos === undefined) {
-          if (!pendingBuy.has(mint) && !pendingSell.has(mint)) held.delete(mint);
+        if (position === undefined) {
+          // No position and nothing pending: forget this coin entirely.
+          if (!pendingBuy.has(mint) && !pendingSell.has(mint)) open.delete(mint);
           continue;
         }
         if (curve === undefined || curve.complete) continue;
         if (pendingSell.has(mint)) continue;
-        const mk = marks.get(mint);
-        const vq = mk ? BigInt(mk.virtual_quote_reserves) : curve.virtual_quote_reserves;
-        const vt = mk ? BigInt(mk.virtual_token_reserves) : curve.virtual_token_reserves;
-        const tokens = pos.token_amount;
-        const cost = pos.cost_lamports;
-        const value = sellValue(tokens, vq, vt, tx);
-        // First take-profit: sell most of the position, let the rest ride.
-        if (!h.tookTp1 && value * BPS >= cost * (BPS + BigInt(p.tp1Bps))) {
+        const mark = marks.get(mint);
+        const vq = mark === undefined ? curve.virtual_quote_reserves : BigInt(mark.virtual_quote_reserves);
+        const vt = mark === undefined ? curve.virtual_token_reserves : BigInt(mark.virtual_token_reserves);
+        const tokens = position.token_amount;
+        const cost = position.cost_lamports;
+        const value = sellProceeds(tokens, vq, vt, tx);
+        const tp1Target = cost * (BPS + BigInt(p.tp1Bps));
+        const tpTarget = cost * (BPS + BigInt(p.tpBps));
+        const slTarget = cost * (BPS - BigInt(p.slBps));
+        // First profit target: peel most of the position, let the rest ride.
+        if (!pos.tookFirst && value * BPS >= tp1Target) {
           const part = (tokens * BigInt(p.tp1PartBps)) / BPS;
           if (part > 0n && orders.length < cap) {
             orders.push({ side: 'sell', mint, token_amount: part, max_slippage_bps: 10_000 });
-            h.tookTp1 = true;
+            pos.tookFirst = true;
             pendingSell.add(mint);
           }
           continue;
         }
-        let exit = false;
-        if (value * BPS >= cost * (BPS + BigInt(p.tpBps))) exit = true;
-        else if (value * BPS <= cost * (BPS - BigInt(p.slBps))) exit = true;
-        else if (now - h.openedSlot > p.maxHold) exit = true;
-        else {
-          const t = tapes.get(mint);
-          if (p.exitOnDevSell && t !== undefined && t.devSold && !h.devSoldAtOpen) exit = true;
-        }
-        if (!exit) continue;
+        // Full exit if any trigger fires.
+        const coin = coins.get(mint);
+        const hitTarget = value * BPS >= tpTarget;
+        const hitStop = value * BPS <= slTarget;
+        const heldTooLong = now - pos.opened > p.maxHold;
+        const devBailed = p.exitOnDevSell && coin !== undefined && coin.devDumped && !pos.devDumpedAtOpen;
+        if (!hitTarget && !hitStop && !heldTooLong && !devBailed) continue;
         if (orders.length >= cap) break;
         orders.push({ side: 'sell', mint, token_amount: tokens, max_slippage_bps: 10_000 });
         pendingSell.add(mint);
       }
 
-      // 4. Entries.
-      let free = state.freeCashLamports();
-      let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
-      for (const mint of seen) {
+      // Entries: walk the mints touched this batch and buy the ones whose tape passes every gate.
+      let cash = state.freeCashLamports();
+      let room = state.hello.caps.max_open_positions - state.committedPositionCount();
+      for (const mint of touched) {
         if (orders.length >= cap) break;
-        if (slotsLeft <= 0) break;
-        const t = tapes.get(mint);
-        if (t === undefined || t.bought) continue;
-        if (held.has(mint) || pendingBuy.has(mint)) continue;
+        if (room <= 0) break;
+        const coin = coins.get(mint);
+        if (coin === undefined || coin.done) continue;
+        if (open.has(mint) || pendingBuy.has(mint)) continue;
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete) continue;
-        const age = now - t.createSlot;
+        const age = now - coin.born;
         if (age < 0 || age > p.maxAge) continue;
-        if (p.skipDevSold && t.devSold) continue;
-        if (t.devBuy < p.minDevBuy || t.devBuy > p.maxDevBuy) continue;
-        const nBuyers = t.buyers.size;
-        if (nBuyers < p.minBuyers || nBuyers > p.maxBuyers) continue;
-        const rq = curve.real_quote_reserves;
-        if (rq < p.minRealSol || rq > p.maxRealSol) continue;
+        if (p.skipDevSold && coin.devDumped) continue;
+        if (!inWindow(coin.devBought, p.minDevBuy, p.maxDevBuy)) continue;
+        if (coin.others.size < p.minBuyers || coin.others.size > p.maxBuyers) continue;
+        if (!inWindow(curve.real_quote_reserves, p.minRealSol, p.maxRealSol)) continue;
         let amount = state.maxBuyLamports(mint);
         if (amount > p.stakeLamports) amount = p.stakeLamports;
         if (amount < p.minBuyLamports) continue;
-        if (free < amount + tx) continue;
-        // Entry slippage guard: the tokens this buy would receive must still
-        // be worth most of the amount if sold immediately, or the curve is
-        // too thin and the entry alone eats the stake.
-        const tokensOut = buyTokens(amount, curve.virtual_quote_reserves, curve.virtual_token_reserves);
-        const immediateValue = sellValue(tokensOut, curve.virtual_quote_reserves, curve.virtual_token_reserves, tx);
-        if (immediateValue * BPS < amount * BigInt(p.minImmediateValueBps)) continue;
+        if (cash < amount + tx) continue;
+        // Entry guard: what this buy returns must still be worth most of the
+        // amount if sold at once, or the curve is too thin and the entry alone
+        // eats the stake.
+        const out = tokensFor(amount, curve.virtual_quote_reserves, curve.virtual_token_reserves);
+        const worthNow = sellProceeds(out, curve.virtual_quote_reserves, curve.virtual_token_reserves, tx);
+        if (worthNow * BPS < amount * BigInt(p.minImmediateValueBps)) continue;
         orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: p.buySlippageBps });
-        free -= amount + tx;
-        slotsLeft--;
-        t.bought = true;
-        held.set(mint, { openedSlot: now, tookTp1: false, devSoldAtOpen: t.devSold });
+        cash -= amount + tx;
+        room--;
+        coin.done = true;
+        open.set(mint, { opened: now, tookFirst: false, devDumpedAtOpen: coin.devDumped });
       }
       return orders;
     },
