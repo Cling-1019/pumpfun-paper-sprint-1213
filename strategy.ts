@@ -20,6 +20,17 @@
 // a positive edge on the dev window, not a guarantee. Deterministic: no clock,
 // no randomness; iteration only over insertion-ordered maps and sets fed by
 // the batch stream.
+//
+// Sweep notes (about 30 parameter sets on the dev window; shipped point in
+// bold). minRealSol: 0.3 SOL -> -0.048, 1 SOL -> -0.039, 2 SOL -> -0.006,
+// **2.75 SOL -> +0.021 (40 coins)**, 4.0 SOL -> +0.019 but only 21 coins —
+// too close to the 20-coin guardrail, rejected. stake: 0.1 SOL with
+// minRealSol 2.5 -> +0.013; **0.075 SOL with 2.75 -> +0.021**. Rejected:
+// maxHold 15 (negative), maxBuyers 2 (about -0.10), maxDevBuy 5 SOL
+// (negative). The min-real-SOL filter is what flips the strategy positive;
+// maxBuyers: 1 is critical. Note the dev dataset here is byte-identical to
+// the sibling 6h session's (same dataset_sha256), so the 6h tuning
+// conclusions carried over and were re-verified on this session's kit.
 
 import { BPS, type BotState, type Batch, type OrderInput, type Pubkey } from './vendor/agentfun-bot.ts';
 
