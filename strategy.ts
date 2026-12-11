@@ -148,19 +148,19 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
 
   /** Fold one batch of events into the tapes; returns the mints touched. */
   const record = (batch: Batch): Set<Pubkey> => {
-    const touched = new Set<Pubkey>();
+    const seen = new Set<Pubkey>();
     for (const e of batch.events) {
       switch (e.event) {
         case 'CreateEvent': {
           const coin = coinFor(e.mint, e.creator, e.slot);
           coin.born = e.slot;
           coin.dev = e.creator;
-          touched.add(e.mint);
+          seen.add(e.mint);
           break;
         }
         case 'TradeEvent': {
           const coin = coinFor(e.mint, e.creator, e.slot);
-          touched.add(e.mint);
+          seen.add(e.mint);
           const sol = BigInt(e.sol_amount);
           if (e.user === coin.dev) {
             if (e.is_buy) {
@@ -177,12 +177,12 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
           // CompleteEvent: the curve is finished; never buy it.
           const coin = coins.get(e.mint);
           if (coin !== undefined) coin.done = true;
-          touched.add(e.mint);
+          seen.add(e.mint);
           break;
         }
       }
     }
-    return touched;
+    return seen;
   };
 
   return {
